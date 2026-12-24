@@ -61,14 +61,19 @@ receivers:
       # when the collector process runs on the same host as the Db2
       # instance, as the Db2 instance owner (or another user with
       # db2audit execute rights). Needs db2_audit_work_dir below, and
-      # needs db2audit itself already enabled and started separately
-      # (this receiver only reads what's configured, e.g.:
-      #   db2audit configure scope audit status both errortype audit
-      #   db2audit configure scope secmaint status both
-      #   db2audit start
-      # ). Captures the AUDIT category (authority successes/failures)
-      # and SECMAINT category (grants/revokes), the Db2 LUW equivalent
-      # of QAUDJRN's AF/CA entry types.
+      # needs a database-level audit policy already applied — the
+      # legacy instance-level `db2audit configure`/`start` is NOT
+      # enough (confirmed live: it only captures db2audit's own CLI
+      # invocations, not GRANT/REVOKE or an authorization-check
+      # failure on a database object). Set up with:
+      #   db2 "CREATE AUDIT POLICY L9AUDIT CATEGORIES SECMAINT STATUS BOTH, CHECKING STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL"
+      #   db2 "AUDIT DATABASE USING POLICY L9AUDIT"
+      # Captures CHECKING (authorization-check successes/failures,
+      # the Db2 LUW equivalent of QAUDJRN's AF entries), SECMAINT
+      # (grants/revokes, equivalent of QAUDJRN's CA), and AUDIT
+      # (db2audit's own archive/extract activity). CHECKING volume can
+      # be high on a busy database — it fires on routine catalog/
+      # package-cache lookups too, not just explicit permission checks.
       db2_audit: false
     # Required only when logs.db2_audit is enabled: a local directory
     # this receiver owns for db2audit's archive/extract cycle.

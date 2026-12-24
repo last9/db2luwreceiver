@@ -103,14 +103,25 @@ type LogsConfig struct {
 	// LUW analog of IBM i's QAUDJRN-based audit_journal log. Unlike
 	// every other signal in this receiver, db2audit has no SQL-callable
 	// API: it is a CLP binary that writes a binary log file, which this
-	// receiver rotates (`db2audit archive`) and reads (`db2audit extract
-	// delasc`) by shelling out — confirmed live end to end. This only
-	// works when the collector runs on the same host as the Db2
-	// instance (not true of every other signal here, which are all
-	// remote-SQL-only). Default false: needs db2audit enabled
-	// separately (this receiver does not turn on auditing itself, only
-	// reads what's already configured) and adds real disk I/O for the
-	// archive/extract cycle every poll.
+	// receiver rotates (`db2audit archive database <database>`) and
+	// reads (`db2audit extract delasc`) by shelling out — confirmed
+	// live end to end. This only works when the collector runs on the
+	// same host as the Db2 instance (not true of every other signal
+	// here, which are all remote-SQL-only).
+	//
+	// Needs a database-level audit policy already applied — confirmed
+	// live that the legacy instance-level `db2audit configure`/`start`
+	// is NOT enough: it only captures db2audit's own CLI invocations
+	// and true instance-scope events, not GRANT/REVOKE or an
+	// authorization-check failure on a database object. The real
+	// setup is:
+	//   CREATE AUDIT POLICY <name> CATEGORIES SECMAINT STATUS BOTH,
+	//     CHECKING STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL
+	//   AUDIT DATABASE USING POLICY <name>
+	// Default false: needs the above already applied (this receiver
+	// does not create the policy itself, only reads what's already
+	// configured) and adds real disk I/O for the archive/extract cycle
+	// every poll.
 	DB2Audit bool `mapstructure:"db2_audit"`
 }
 

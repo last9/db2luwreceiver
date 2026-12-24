@@ -31,14 +31,23 @@ type db2auditCheckpoint struct {
 	SeenAtTimestamp []string  `json:"seen_at_timestamp"`
 }
 
-// pollDB2Audit rotates db2audit's active log (`db2audit archive`),
-// extracts it to delimited ASCII (`db2audit extract delasc`), parses
-// the AUDIT and SECMAINT category files (column layout from the
-// instance's own sqllib/misc/db2audit.ddl, confirmed live against a
-// real Db2 12.1 instance), emits one log record per new row, and
-// removes the extracted files once parsed. Requires running on the
-// same host as the Db2 instance and `db2audit` on PATH as the Db2
-// instance owner.
+// pollDB2Audit rotates the *database-scoped* audit log
+// (`db2audit archive database <database>`) and extracts it to
+// delimited ASCII (`db2audit extract delasc`). This is deliberately
+// the database-scoped log, not the instance-scoped one: confirmed
+// live that security-relevant database-object events (GRANT/REVOKE,
+// authorization-check failures against a table) only land here, and
+// only once a `CREATE AUDIT POLICY ... CATEGORIES SECMAINT, CHECKING
+// STATUS BOTH` + `AUDIT DATABASE USING POLICY <name>` has been applied
+// (an instance-level `db2audit configure`/`start`, by contrast, only
+// captures db2audit's own CLI invocations and true instance-scope
+// events — confirmed live it does NOT catch GRANT or an authorization
+// failure on a database object). Parses the AUDIT, SECMAINT and
+// CHECKING category files (column layout from the instance's own
+// sqllib/misc/db2audit.ddl, confirmed live against a real Db2 12.1
+// instance), emits one log record per new row, and removes the
+// extracted files once parsed. Requires running on the same host as
+// the Db2 instance and `db2audit` on PATH as the Db2 instance owner.
 func pollDB2Audit(ctx context.Context, hostname, database, archivePath string, store storage.Client, initialLookback time.Duration) (plog.Logs, db2auditCheckpoint, error) {
 	cp, err := loadDB2AuditCheckpoint(ctx, store, initialLookback)
 	if err != nil {
@@ -54,7 +63,7 @@ func pollDB2Audit(ctx context.Context, hostname, database, archivePath string, s
 		return plog.Logs{}, db2auditCheckpoint{}, fmt.Errorf("mkdir extract dir: %w", err)
 	}
 
-	archived, err := runDB2AuditArchive(ctx, archiveDir)
+	archived, err := runDB2AuditArchive(ctx, database, archiveDir)
 	if err != nil {
 		return plog.Logs{}, db2auditCheckpoint{}, fmt.Errorf("db2audit archive: %w", err)
 	}
@@ -81,7 +90,7 @@ func pollDB2Audit(ctx context.Context, hostname, database, archivePath string, s
 		alreadySeen[id] = true
 	}
 
-	for _, cat := range []string{"audit", "secmaint"} {
+	for _, cat := range []string{"audit", "secmaint", "checking"} {
 		path := filepath.Join(extractDir, cat+".del")
 		if err := appendDB2AuditRecords(sl, path, cat, &newCP, alreadySeen); err != nil {
 			return plog.Logs{}, db2auditCheckpoint{}, fmt.Errorf("parse %s.del: %w", cat, err)
@@ -91,21 +100,22 @@ func pollDB2Audit(ctx context.Context, hostname, database, archivePath string, s
 	return ld, newCP, nil
 }
 
-// runDB2AuditArchive rotates db2audit's active instance log into dir
-// and returns the archived file's base name, or "" if nothing was
-// written (e.g. auditing is off, or nothing happened since the last
-// archive).
-func runDB2AuditArchive(ctx context.Context, dir string) (string, error) {
+// runDB2AuditArchive rotates db2audit's active database-scoped log
+// into dir and returns the archived file's base name, or "" if
+// nothing was written. Confirmed live: when there is genuinely
+// nothing new since the last archive, `db2audit archive` fails with
+// AUD0003N ("I/O error") rather than succeeding as a no-op — this is
+// indistinguishable from a real I/O problem from the exit code alone,
+// so this checks the directory's actual contents before and after
+// rather than trusting the command's own success/failure.
+func runDB2AuditArchive(ctx context.Context, database, dir string) (string, error) {
 	before, err := listLogFiles(dir)
 	if err != nil {
 		return "", err
 	}
 
-	cmd := exec.CommandContext(ctx, "db2audit", "archive", "to", dir)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("%w: %s", err, out)
-	}
+	cmd := exec.CommandContext(ctx, "db2audit", "archive", "database", database, "to", dir)
+	out, _ := cmd.CombinedOutput()
 
 	after, err := listLogFiles(dir)
 	if err != nil {
@@ -115,6 +125,9 @@ func runDB2AuditArchive(ctx context.Context, dir string) (string, error) {
 		if !before[name] {
 			return name, nil
 		}
+	}
+	if cmd.ProcessState != nil && !cmd.ProcessState.Success() && !strings.Contains(string(out), "AUD0003N") {
+		return "", fmt.Errorf("db2audit archive: %s", out)
 	}
 	return "", nil
 }
@@ -169,6 +182,13 @@ const (
 	secmaintColGrantor   = 18
 	secmaintColGrantee   = 19
 	secmaintColPrivAuth  = 21
+
+	checkingColEvent     = 2
+	checkingColStatus    = 4
+	checkingColAuthID    = 7
+	checkingColObjSchema = 15
+	checkingColObjName   = 16
+	checkingColObjType   = 17
 )
 
 func appendDB2AuditRecords(sl plog.ScopeLogs, path, category string, cp *db2auditCheckpoint, alreadySeen map[string]bool) error {
@@ -237,6 +257,21 @@ func appendDB2AuditRecords(sl plog.ScopeLogs, path, category string, cp *db2audi
 			attrs.PutStr("db2.audit.object_name", objName)
 			attrs.PutStr("db2.audit.object_type", objType)
 			lr.Body().SetStr(fmt.Sprintf("Db2 LUW security change: %s on %s %s, %s -> %s", event, objType, objName, grantor, grantee))
+		case "checking":
+			event := strings.Trim(rec[checkingColEvent], `"`)
+			authID := strings.Trim(rec[checkingColAuthID], `"`)
+			objName := strings.Trim(rec[checkingColObjName], `"`)
+			objType := strings.Trim(rec[checkingColObjType], `"`)
+			attrs.PutStr("event.name", "db2.audit.checking")
+			attrs.PutStr("db2.audit.event", event)
+			attrs.PutStr("db2.audit.auth_id", authID)
+			attrs.PutStr("db2.audit.object_name", objName)
+			attrs.PutStr("db2.audit.object_type", objType)
+			outcome := "allowed"
+			if status != 0 {
+				outcome = "denied"
+			}
+			lr.Body().SetStr(fmt.Sprintf("Db2 LUW authorization check: %s on %s %s by %s (%s)", event, objType, objName, authID, outcome))
 		}
 		attrs.PutStr("db.system.name", "db2")
 
