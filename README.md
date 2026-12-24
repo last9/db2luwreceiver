@@ -3,7 +3,10 @@
 A Last9 OTel receiver for Db2 for Linux, UNIX, and Windows (Db2 LUW). Connects
 directly to the database over DRDA with a pure Go driver, collects metrics
 and logs over SQL, and sends plain OTLP metrics and logs to Last9. Nothing is
-installed on the Db2 LUW host beyond the collector itself.
+installed on the Db2 LUW host beyond the collector itself, and the collector
+does not need to run on that host either — every signal except
+`logs.db2_audit` (see below) works from anywhere with network access to the
+database.
 
 A separate receiver from [last9/ibmireceiver](https://github.com/last9/ibmireceiver):
 Db2 LUW and Db2 for i (the database inside IBM i/AS400) are different
@@ -19,9 +22,9 @@ for the full field list and per-signal comments. In short:
 - **Metrics** (all on by default except `queries`): database (connections,
   commits/rollbacks, CPU time, sorts, hash joins, locks), bufferpool,
   tablespace, table, index, backup, and opt-in per-statement query counters.
-- **Logs** (both opt-in): db2diag.log content via `SYSPROC.PD_GET_LOG_MSGS`,
-  and query plans via `EXPLAIN PLAN FOR` on the package cache's top
-  statements by execution count.
+- **Logs** (all opt-in): db2diag.log content via `SYSPROC.PD_GET_LOG_MSGS`,
+  query plans via `EXPLAIN PLAN FOR` on the package cache's top statements by
+  execution count, and `db2_audit` — see below.
 
 Every metric needs only `CONNECT` on the target database. The two opt-in
 signals that read `SYSPROC.MON_GET_PKG_CACHE_STMT` (`metrics.queries` and
@@ -30,6 +33,33 @@ signals that read `SYSPROC.MON_GET_PKG_CACHE_STMT` (`metrics.queries` and
 ```sql
 GRANT EXECUTE ON FUNCTION SYSPROC.MON_GET_PKG_CACHE_STMT TO USER YOURSVCUSER
 ```
+
+All of the above runs over the SQL connection — the collector can run
+anywhere with network access to the database, not necessarily on the Db2 LUW
+host.
+
+### `logs.db2_audit` is the one exception
+
+Unlike everything else in this receiver, `logs.db2_audit` has no SQL-callable
+API: it shells out to the `db2audit` CLP command to read Db2's native audit
+facility, the Db2 LUW analog of IBM i's QAUDJRN-based audit log. This means:
+
+- The collector process **must run on the same host as the Db2 instance**,
+  as the Db2 instance owner (or another OS user with `db2audit` execute
+  rights) — it cannot read a remote instance's audit log over the network.
+- A database-level audit policy must already be applied (the legacy
+  instance-level `db2audit configure`/`start` is **not** enough — confirmed
+  live it never captures GRANT/REVOKE or an authorization-check failure on a
+  database object):
+  ```sql
+  CREATE AUDIT POLICY L9AUDIT CATEGORIES SECMAINT STATUS BOTH,
+    CHECKING STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL
+  AUDIT DATABASE USING POLICY L9AUDIT
+  ```
+
+Every other signal is unaffected by whether `db2_audit` is enabled: leave it
+`false` (the default) to run the collector remotely, on infrastructure
+separate from the Db2 LUW host.
 
 ## Build
 

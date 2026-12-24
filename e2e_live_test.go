@@ -101,7 +101,7 @@ func TestLiveScrapers(t *testing.T) {
 			t.Skip("db2audit not on PATH — this signal only runs on the same host as the Db2 instance; run this subtest inside the db2luw-dev container itself as db2inst1")
 		}
 		store := newFakeStorage()
-		ld, _, err := pollDB2Audit(ctx, "127.0.0.1", "TESTDB", t.TempDir(), store, 24*time.Hour)
+		ld, _, err := pollDB2Audit(ctx, db, "127.0.0.1", "TESTDB", t.TempDir(), store, 24*time.Hour)
 		if err != nil {
 			t.Fatalf("pollDB2Audit failed: %v", err)
 		}

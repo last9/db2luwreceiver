@@ -101,13 +101,20 @@ type LogsConfig struct {
 
 	// DB2Audit polls Db2's native audit facility (db2audit), the Db2
 	// LUW analog of IBM i's QAUDJRN-based audit_journal log. Unlike
-	// every other signal in this receiver, db2audit has no SQL-callable
-	// API: it is a CLP binary that writes a binary log file, which this
-	// receiver rotates (`db2audit archive database <database>`) and
-	// reads (`db2audit extract delasc`) by shelling out — confirmed
-	// live end to end. This only works when the collector runs on the
-	// same host as the Db2 instance (not true of every other signal
-	// here, which are all remote-SQL-only).
+	// every other signal in this receiver, db2audit writes a binary log
+	// file on the Db2 server's own filesystem: this receiver rotates it
+	// via `SYSPROC.AUDIT_ARCHIVE`, a real SQL-callable table function
+	// (confirmed live, needs only a SECADM/EXECUTE grant, no OS shell
+	// access), then reads it via the `db2audit extract delasc` CLP
+	// command — kept as a shell-out deliberately, because the SQL
+	// equivalent (`SYSPROC.AUDIT_DELIM_EXTRACT`) produces an
+	// undocumented, differently-padded column layout (confirmed live
+	// and confirmed undocumented in IBM's own Db2 docs) that this
+	// receiver's parser is not calibrated against. Both the archive and
+	// extract steps write their output to the Db2 server's own
+	// filesystem, not back over the SQL connection, so this only works
+	// when the collector runs on the same host as the Db2 instance (not
+	// true of every other signal here, which are all remote-SQL-only).
 	//
 	// Needs a database-level audit policy already applied — confirmed
 	// live that the legacy instance-level `db2audit configure`/`start`

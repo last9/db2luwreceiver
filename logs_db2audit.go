@@ -5,6 +5,7 @@ package db2luwreceiver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -31,24 +32,49 @@ type db2auditCheckpoint struct {
 	SeenAtTimestamp []string  `json:"seen_at_timestamp"`
 }
 
-// pollDB2Audit rotates the *database-scoped* audit log
-// (`db2audit archive database <database>`) and extracts it to
-// delimited ASCII (`db2audit extract delasc`). This is deliberately
-// the database-scoped log, not the instance-scoped one: confirmed
-// live that security-relevant database-object events (GRANT/REVOKE,
+// pollDB2Audit rotates the *database-scoped* audit log via
+// `SYSPROC.AUDIT_ARCHIVE` — a real SQL-callable table function
+// (confirmed live against SYSCAT.ROUTINES), not the db2audit CLP
+// command, so archiving needs only a SECADM/EXECUTE grant over the
+// SQL connection, no OS shell access and no SYSADM authority — then
+// extracts it with the `db2audit extract delasc` CLP command, which
+// is kept as-is: `SYSPROC.AUDIT_DELIM_EXTRACT`, the SQL-callable
+// extract equivalent, exists but its delimited output has an
+// undocumented column-padding shape that doesn't match delasc's
+// standard quoted-CSV layout (confirmed live, and confirmed
+// undocumented — no IBM Db2 11.5/12.1 doc page describes it), so
+// reusing it here would mean guessing a security-sensitive parser's
+// column indices rather than knowing them. This is deliberately the
+// database-scoped log, not the instance-scoped one: confirmed live
+// that security-relevant database-object events (GRANT/REVOKE,
 // authorization-check failures against a table) only land here, and
-// only once a `CREATE AUDIT POLICY ... CATEGORIES SECMAINT, CHECKING
-// STATUS BOTH` + `AUDIT DATABASE USING POLICY <name>` has been applied
-// (an instance-level `db2audit configure`/`start`, by contrast, only
-// captures db2audit's own CLI invocations and true instance-scope
-// events — confirmed live it does NOT catch GRANT or an authorization
-// failure on a database object). Parses the AUDIT, SECMAINT and
-// CHECKING category files (column layout from the instance's own
-// sqllib/misc/db2audit.ddl, confirmed live against a real Db2 12.1
-// instance), emits one log record per new row, and removes the
-// extracted files once parsed. Requires running on the same host as
-// the Db2 instance and `db2audit` on PATH as the Db2 instance owner.
-func pollDB2Audit(ctx context.Context, hostname, database, archivePath string, store storage.Client, initialLookback time.Duration) (plog.Logs, db2auditCheckpoint, error) {
+// only once a `CREATE AUDIT POLICY ... CATEGORIES SECMAINT STATUS
+// BOTH, CHECKING STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL` +
+// `AUDIT DATABASE USING POLICY <name>` has been applied via SQL (the
+// legacy instance-level `db2audit configure`/`start` CLP path, by
+// contrast, only captures db2audit's own CLI invocations and true
+// instance-scope events — confirmed live it does NOT catch GRANT or
+// an authorization failure on a database object).
+//
+// Both AUDIT_ARCHIVE and the db2audit extract CLP command run on /
+// write to the Db2 *server's* own filesystem, not back over the SQL
+// connection to the client (confirmed live for AUDIT_ARCHIVE: its
+// output file lands inside the database container, never on the
+// calling host) — so this still requires running on the same host as
+// the Db2 instance to read archiveDir/extractDir off the local
+// filesystem. A theoretical pure-SQL readback via `SELECT * FROM
+// EXTERNAL '<path>' (...)` was tried and tested live on two
+// independent container runtimes (Docker/amd64 and podman/ppc64le):
+// both failed identically with SQL20569N reason code 1, traced to the
+// db2fmp fenced-mode process failing to open even a trivial
+// hand-written file — a real limitation of the Db2 LUW Community
+// Edition container image itself, not a syntax or permissions issue,
+// so same-host deployment for this one signal stands. Parses the
+// AUDIT, SECMAINT and CHECKING category files (column layout from the
+// instance's own sqllib/misc/db2audit.ddl, confirmed live against a
+// real Db2 12.1 instance), emits one log record per new row, and
+// removes the extracted files once parsed.
+func pollDB2Audit(ctx context.Context, db *sql.DB, hostname, database, archivePath string, store storage.Client, initialLookback time.Duration) (plog.Logs, db2auditCheckpoint, error) {
 	cp, err := loadDB2AuditCheckpoint(ctx, store, initialLookback)
 	if err != nil {
 		return plog.Logs{}, db2auditCheckpoint{}, fmt.Errorf("load db2audit checkpoint: %w", err)
@@ -63,9 +89,9 @@ func pollDB2Audit(ctx context.Context, hostname, database, archivePath string, s
 		return plog.Logs{}, db2auditCheckpoint{}, fmt.Errorf("mkdir extract dir: %w", err)
 	}
 
-	archived, err := runDB2AuditArchive(ctx, database, archiveDir)
+	archived, err := runDB2AuditArchive(ctx, db, database, archiveDir)
 	if err != nil {
-		return plog.Logs{}, db2auditCheckpoint{}, fmt.Errorf("db2audit archive: %w", err)
+		return plog.Logs{}, db2auditCheckpoint{}, fmt.Errorf("AUDIT_ARCHIVE: %w", err)
 	}
 	if archived == "" {
 		// Nothing new since the last archive; not an error.
@@ -100,50 +126,52 @@ func pollDB2Audit(ctx context.Context, hostname, database, archivePath string, s
 	return ld, newCP, nil
 }
 
-// runDB2AuditArchive rotates db2audit's active database-scoped log
-// into dir and returns the archived file's base name, or "" if
-// nothing was written. Confirmed live: when there is genuinely
-// nothing new since the last archive, `db2audit archive` fails with
-// AUD0003N ("I/O error") rather than succeeding as a no-op — this is
-// indistinguishable from a real I/O problem from the exit code alone,
-// so this checks the directory's actual contents before and after
-// rather than trusting the command's own success/failure.
-func runDB2AuditArchive(ctx context.Context, database, dir string) (string, error) {
-	before, err := listLogFiles(dir)
+// runDB2AuditArchive calls SYSPROC.AUDIT_ARCHIVE(dir, dbpartitionnum)
+// — confirmed live via SYSCAT.ROUTINEPARMS as a table function
+// returning (DBPARTITIONNUM, PATH, FILE, SQLCODE, SQLSTATE, SQLERRMC,
+// MEMBER) — to rotate db2audit's active database-scoped log into dir,
+// and returns the archived file's base name, or "" if nothing was
+// written. -1 for dbpartitionnum targets the local (non-partitioned)
+// database, confirmed live. Unlike the legacy `db2audit archive` CLP
+// command, this returns zero rows (not an error) when there is
+// nothing new to archive — confirmed live — so no AUD0003N-style
+// false-error workaround is needed here.
+func runDB2AuditArchive(ctx context.Context, db *sql.DB, database, dir string) (string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT FILE, SQLCODE, SQLERRMC FROM TABLE(SYSPROC.AUDIT_ARCHIVE(?, -1)) AS T`, dir)
 	if err != nil {
 		return "", err
 	}
+	defer rows.Close()
 
-	cmd := exec.CommandContext(ctx, "db2audit", "archive", "database", database, "to", dir)
-	out, _ := cmd.CombinedOutput()
-
-	after, err := listLogFiles(dir)
-	if err != nil {
-		return "", err
-	}
-	for name := range after {
-		if !before[name] {
-			return name, nil
+	var file string
+	var sqlcode int
+	var sqlerrmc sql.NullString
+	found := false
+	for rows.Next() {
+		if err := rows.Scan(&file, &sqlcode, &sqlerrmc); err != nil {
+			return "", err
 		}
+		found = true
 	}
-	if cmd.ProcessState != nil && !cmd.ProcessState.Success() && !strings.Contains(string(out), "AUD0003N") {
-		return "", fmt.Errorf("db2audit archive: %s", out)
+	if err := rows.Err(); err != nil {
+		return "", err
 	}
-	return "", nil
+	if !found {
+		return "", nil
+	}
+	if sqlcode != 0 {
+		return "", fmt.Errorf("AUDIT_ARCHIVE sqlcode %d: %s", sqlcode, sqlerrmc.String)
+	}
+	return file, nil
 }
 
-func listLogFiles(dir string) (map[string]bool, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	names := make(map[string]bool, len(entries))
-	for _, e := range entries {
-		names[e.Name()] = true
-	}
-	return names, nil
-}
-
+// runDB2AuditExtract shells out to `db2audit extract delasc`, the
+// CLP command, deliberately not SYSPROC.AUDIT_DELIM_EXTRACT: the SQL
+// routine's delimited output has an undocumented column-padding shape
+// (confirmed live, confirmed undocumented in IBM's Db2 11.5/12.1
+// docs) that does not match the delasc layout the parser below is
+// calibrated against, so using it would mean guessing column indices
+// for a security-sensitive signal rather than knowing them.
 func runDB2AuditExtract(ctx context.Context, archiveDir, archivedFile, extractDir string) error {
 	cmd := exec.CommandContext(ctx, "db2audit", "extract", "delasc", "to", extractDir,
 		"from", "path", archiveDir, "files", archivedFile)

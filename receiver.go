@@ -200,7 +200,7 @@ func (r *db2luwReceiver) startDB2AuditPollLoop(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				ld, newCP, err := pollDB2Audit(ctx, r.cfg.Hostname, r.cfg.Database, r.cfg.DB2AuditWorkDir, r.storage, 2*time.Minute)
+				ld, newCP, err := pollDB2Audit(ctx, r.db, r.cfg.Hostname, r.cfg.Database, r.cfg.DB2AuditWorkDir, r.storage, 2*time.Minute)
 				if err != nil {
 					r.set.Logger.Warn("db2luwreceiver: db2audit poll had errors", zap.Error(err))
 					continue
