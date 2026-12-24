@@ -98,6 +98,20 @@ type LogsConfig struct {
 	// seen, which is still write activity an operator may want to
 	// opt into deliberately rather than get by default.
 	QueryPlans bool `mapstructure:"query_plans"`
+
+	// DB2Audit polls Db2's native audit facility (db2audit), the Db2
+	// LUW analog of IBM i's QAUDJRN-based audit_journal log. Unlike
+	// every other signal in this receiver, db2audit has no SQL-callable
+	// API: it is a CLP binary that writes a binary log file, which this
+	// receiver rotates (`db2audit archive`) and reads (`db2audit extract
+	// delasc`) by shelling out — confirmed live end to end. This only
+	// works when the collector runs on the same host as the Db2
+	// instance (not true of every other signal here, which are all
+	// remote-SQL-only). Default false: needs db2audit enabled
+	// separately (this receiver does not turn on auditing itself, only
+	// reads what's already configured) and adds real disk I/O for the
+	// archive/extract cycle every poll.
+	DB2Audit bool `mapstructure:"db2_audit"`
 }
 
 // Config is db2luwreceiver's collector-YAML configuration.
@@ -122,6 +136,14 @@ type Config struct {
 	// checkpoint db2diag.log's last-read TIMESTAMP. Required only when
 	// logs.db2diag is enabled.
 	Storage *component.ID `mapstructure:"storage"`
+
+	// DB2AuditWorkDir is a local directory this receiver owns for
+	// db2audit's archive/extract cycle (two subdirectories: archive/,
+	// extract/). Required only when logs.db2_audit is enabled. Must be
+	// writable by the same OS user the collector runs as, which must
+	// also be able to run the db2audit CLP command (normally the Db2
+	// instance owner).
+	DB2AuditWorkDir string `mapstructure:"db2_audit_work_dir"`
 }
 
 func (c *Config) Validate() error {
@@ -142,6 +164,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Logs.DB2Diag && c.Storage == nil {
 		return errors.New("storage must be set when logs.db2diag is enabled (checkpoints need a file_storage extension)")
+	}
+	if c.Logs.DB2Audit {
+		if c.Storage == nil {
+			return errors.New("storage must be set when logs.db2_audit is enabled (checkpoints need a file_storage extension)")
+		}
+		if c.DB2AuditWorkDir == "" {
+			return errors.New("db2_audit_work_dir must be set when logs.db2_audit is enabled")
+		}
 	}
 	return nil
 }

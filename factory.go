@@ -49,6 +49,7 @@ func createDefaultConfig() component.Config {
 		Logs: LogsConfig{
 			DB2Diag:    false, // extra log volume; opt-in
 			QueryPlans: false, // writes to SYSTOOLS.EXPLAIN_*; opt-in
+			DB2Audit:   false, // needs db2audit enabled + same-host exec; opt-in
 		},
 	}
 }

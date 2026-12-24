@@ -6,6 +6,7 @@ package db2luwreceiver
 import (
 	"context"
 	"database/sql"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -93,6 +94,18 @@ func TestLiveScrapers(t *testing.T) {
 			t.Fatalf("second pollQueryPlans failed: %v", err)
 		}
 		t.Logf("query_plans second poll: %d log records (checkpoint should suppress re-explaining)", ld2.LogRecordCount())
+	})
+
+	t.Run("db2audit", func(t *testing.T) {
+		if _, err := exec.LookPath("db2audit"); err != nil {
+			t.Skip("db2audit not on PATH — this signal only runs on the same host as the Db2 instance; run this subtest inside the db2luw-dev container itself as db2inst1")
+		}
+		store := newFakeStorage()
+		ld, _, err := pollDB2Audit(ctx, "127.0.0.1", "TESTDB", t.TempDir(), store, 24*time.Hour)
+		if err != nil {
+			t.Fatalf("pollDB2Audit failed: %v", err)
+		}
+		t.Logf("db2audit: %d log records", ld.LogRecordCount())
 	})
 
 	t.Run("db2diag_checkpoint_continuity", func(t *testing.T) {

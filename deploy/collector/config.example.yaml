@@ -53,6 +53,26 @@ receivers:
       # metrics.queries, since it reads the same package cache for
       # statement text.
       query_plans: false
+      # Opt-in: Db2's native audit facility (db2audit), the Db2 LUW
+      # analog of IBM i's QAUDJRN-based audit_journal log. Unlike every
+      # other signal in this receiver, db2audit has no SQL-callable
+      # API — this collector shells out to the db2audit CLP command to
+      # rotate (archive) and read (extract) its log, which only works
+      # when the collector process runs on the same host as the Db2
+      # instance, as the Db2 instance owner (or another user with
+      # db2audit execute rights). Needs db2_audit_work_dir below, and
+      # needs db2audit itself already enabled and started separately
+      # (this receiver only reads what's configured, e.g.:
+      #   db2audit configure scope audit status both errortype audit
+      #   db2audit configure scope secmaint status both
+      #   db2audit start
+      # ). Captures the AUDIT category (authority successes/failures)
+      # and SECMAINT category (grants/revokes), the Db2 LUW equivalent
+      # of QAUDJRN's AF/CA entry types.
+      db2_audit: false
+    # Required only when logs.db2_audit is enabled: a local directory
+    # this receiver owns for db2audit's archive/extract cycle.
+    db2_audit_work_dir: /var/lib/db2luwreceiver-collector/db2audit
     storage: file_storage
 
 extensions:
