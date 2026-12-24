@@ -1,0 +1,147 @@
+// Copyright (c) Last9, Inc.
+// All rights reserved.
+
+package db2luwreceiver
+
+import (
+	"errors"
+	"time"
+
+	"go.opentelemetry.io/collector/component"
+)
+
+// MetricsConfig toggles each metric scraper group. All default true,
+// matching ibmireceiver's convention: a user who wants a subset sets
+// the others to false explicitly, rather than opting into everything.
+//
+// Grouping mirrors Datadog's own ibm_db2 check (confirmed against its
+// metadata.csv, 81 metrics total) so a side-by-side coverage claim
+// maps cleanly: every group here corresponds to one or more
+// MON_GET_* table functions Datadog's check also reads.
+type MetricsConfig struct {
+	// Database covers instance- and database-wide counters that don't
+	// fit a per-object group below: connections, commits/rollbacks,
+	// CPU time, sorts, hash joins, lock counts/waits/timeouts/
+	// deadlocks/escalations, row/wait counters. Datadog's own check
+	// groups locks separately; here they're part of Database since
+	// both come off the same single MON_GET_DATABASE(-2) call — no
+	// separate toggle, to avoid querying it twice for a split that
+	// doesn't exist at the SQL level.
+	Database bool `mapstructure:"database"`
+
+	// Bufferpool: hit ratios (overall + per page type: data, index,
+	// column-organized, XDA) and logical/physical read counts, at both
+	// bufferpool and bufferpool-group scope. MON_GET_BUFFERPOOL.
+	Bufferpool bool `mapstructure:"bufferpool"`
+
+	// Tablespace: size, usable size, used size, utilization percent.
+	// MON_GET_TABLESPACE; percent and byte values are computed from
+	// TBSP_USED_PAGES / TBSP_TOTAL_PAGES / TBSP_USABLE_PAGES *
+	// TBSP_PAGE_SIZE — MON_GET_TABLESPACE has no direct byte or
+	// percent column (confirmed live against Db2 12.1 Community
+	// Edition).
+	Tablespace bool `mapstructure:"tablespace"`
+
+	// Log: active log space used/available/utilized (in 4KiB blocks),
+	// log read/write page counts, disk wait time. MON_GET_DATABASE(-2)
+	// and MON_GET_TRANSACTION_LOG.
+	Log bool `mapstructure:"log"`
+
+	// Table: per-table row count, estimated size, rows read, scans,
+	// overflow accesses, and rows inserted/updated/deleted per second.
+	// SYSCAT.TABLES for identity/estimates plus MON_GET_TABLE for
+	// activity counters.
+	Table bool `mapstructure:"table"`
+
+	// Index: per-index scans, index-only scans, key updates, and
+	// estimated size. MON_GET_INDEX.
+	Index bool `mapstructure:"index"`
+
+	// Backup: time since the latest completed database backup, read
+	// off MON_GET_DATABASE's LAST_BACKUP column (matches Datadog's own
+	// ibm_db2.backup.latest exactly, confirmed against its source).
+	Backup bool `mapstructure:"backup"`
+
+	// Queries covers per-statement counters from the package cache
+	// (MON_GET_PKG_CACHE_STMT) — execution count, CPU time, lock
+	// waits/wait time, rows read/returned. Default false, matching
+	// Datadog's own framing of this as an opt-in "Database Monitoring"
+	// preview: it needs an extra grant beyond every other metric group
+	// here (GRANT EXECUTE ON FUNCTION SYSPROC.MON_GET_PKG_CACHE_STMT,
+	// confirmed live — every other MON_GET_* function used elsewhere
+	// in this receiver needed no such grant), and reads cached SQL
+	// text, a materially different privacy footprint than a count or
+	// gauge.
+	Queries bool `mapstructure:"queries"`
+}
+
+// LogsConfig toggles log sources. DB2Diag reads db2diag.log content
+// through SYSPROC.PD_GET_LOG_MSGS, a table function Db2 itself
+// exposes over the same SQL connection — confirmed live there is no
+// filesystem/file-path access needed (unlike a naive file-tail
+// design), so this needs no path field, just a checkpoint
+// (TIMESTAMP-based, like ibmireceiver's history_log poller). Defaults
+// false only because an operator may not want extra log volume by
+// default, not because of any missing-authority concern: no special
+// grant was needed to query it on a stock instance (confirmed live).
+type LogsConfig struct {
+	DB2Diag bool `mapstructure:"db2diag"`
+
+	// QueryPlans captures EXPLAIN PLAN FOR output for the top
+	// (by execution count) statements in the package cache, as log
+	// records. Needs one one-time setup step this receiver runs
+	// itself (CALL SYSPROC.SYSINSTALLOBJECTS, confirmed live and
+	// idempotent) to create the stock EXPLAIN tables under SYSTOOLS —
+	// no activity event monitor, no DBM CFG change. Default false:
+	// EXPLAIN PLAN FOR never executes the statement itself, but it
+	// does write rows into SYSTOOLS.EXPLAIN_* on every new statement
+	// seen, which is still write activity an operator may want to
+	// opt into deliberately rather than get by default.
+	QueryPlans bool `mapstructure:"query_plans"`
+}
+
+// Config is db2luwreceiver's collector-YAML configuration.
+type Config struct {
+	Hostname string `mapstructure:"host"`
+	Port     int    `mapstructure:"port"`
+	Database string `mapstructure:"database"`
+	Username string `mapstructure:"username"`
+	Password string `mapstructure:"password"`
+
+	// DisableTLS connects over plain TCP instead of SSL. Default false
+	// (TLS required) — see driver.Config's own doc for why most
+	// pre-production instances need this set true.
+	DisableTLS bool `mapstructure:"disable_tls"`
+
+	CollectionInterval time.Duration `mapstructure:"collection_interval"`
+
+	Metrics MetricsConfig `mapstructure:"metrics"`
+	Logs    LogsConfig    `mapstructure:"logs"`
+
+	// Storage names the file_storage extension instance used to
+	// checkpoint db2diag.log's last-read TIMESTAMP. Required only when
+	// logs.db2diag is enabled.
+	Storage *component.ID `mapstructure:"storage"`
+}
+
+func (c *Config) Validate() error {
+	if c.Hostname == "" {
+		return errors.New("host must be set")
+	}
+	if c.Database == "" {
+		return errors.New("database must be set")
+	}
+	if c.Username == "" {
+		return errors.New("username must be set")
+	}
+	if c.Password == "" {
+		return errors.New("password must be set")
+	}
+	if c.CollectionInterval <= 0 {
+		return errors.New("collection_interval must be positive")
+	}
+	if c.Logs.DB2Diag && c.Storage == nil {
+		return errors.New("storage must be set when logs.db2diag is enabled (checkpoints need a file_storage extension)")
+	}
+	return nil
+}

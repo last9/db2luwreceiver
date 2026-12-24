@@ -1,0 +1,40 @@
+# OpenTelemetry Collector Builder (ocb) manifest for db2luwreceiver.
+# Build locally: `builder --config deploy/collector/builder-config.yaml`
+#
+# db2luwreceiver's own go.mod pins collector core v1.56.0 / storage
+# extension v0.117.0, matching ibmireceiver's pin (shared driver
+# lineage, same compatibility constraints). This distribution pins
+# the current matching core/contrib pair instead (v1.73.0 core /
+# v0.167.0 contrib) rather than `go mod tidy`'s default of bumping
+# core to latest while leaving contrib modules pinned wherever this
+# file sets them — see ibmireceiver's own builder-config.yaml for the
+# confirmed compile failure that mismatch causes.
+
+dist:
+  module: github.com/last9/db2luwreceiver/collector
+  name: db2luwreceiver-collector
+  description: OpenTelemetry Collector distribution with the Last9 Db2 LUW receiver bundled
+  output_path: ./_build
+  version: 0.1.0
+
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v1.73.0
+  - gomod: github.com/last9/db2luwreceiver/db2luwreceiver v0.0.0
+    import: github.com/last9/db2luwreceiver/db2luwreceiver
+    path: ./
+
+processors:
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.167.0
+  - gomod: go.opentelemetry.io/collector/processor/memorylimiterprocessor v0.167.0
+
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.167.0
+  - gomod: go.opentelemetry.io/collector/exporter/otlpexporter v0.167.0
+  - gomod: go.opentelemetry.io/collector/exporter/otlphttpexporter v0.167.0
+
+extensions:
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.167.0
+  - gomod: go.opentelemetry.io/collector/extension/zpagesextension v0.167.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckextension v0.167.0
+
+connectors: []

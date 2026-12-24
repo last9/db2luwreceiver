@@ -1,0 +1,86 @@
+# Example config for db2luwreceiver-collector.
+#
+# No special authority or grant is needed beyond CONNECT on the
+# target database for the metrics below — every MON_GET_* table
+# function and SYSCAT view queried here is readable by any connected
+# user by default on a stock instance (confirmed live against Db2
+# 12.1 Community Edition). logs.db2diag needs no extra grant either
+# (SYSPROC.PD_GET_LOG_MSGS, confirmed live). metrics.queries and
+# logs.query_plans are the two exceptions — see their own comments
+# below.
+
+receivers:
+  db2luw:
+    host: your-db2-host.example.com
+    port: 50000
+    database: YOURDB
+    username: YOURSVCUSER
+    password: ${env:DB2LUW_PASSWORD}
+    # Set true only against an instance with no SSL listener
+    # configured (e.g. local development) — never the right default
+    # for a system handling real customer data.
+    disable_tls: false
+    collection_interval: 60s
+    metrics:
+      # Connections, commits/rollbacks, CPU time, sorts, hash joins,
+      # and locks (held/waiting/wait time/timeouts/escalations/
+      # deadlocks) — all from one MON_GET_DATABASE(-2) call. No
+      # separate "lock" toggle: Datadog's check groups locks
+      # separately, but both come off the same query here.
+      database: true
+      bufferpool: true    # MON_GET_BUFFERPOOL: hit ratios, logical/physical reads per page type
+      tablespace: true     # MON_GET_TABLESPACE: size, usable size, used size, utilization percent
+      log: true            # MON_GET_TRANSACTION_LOG: active log space used/available, log I/O
+      table: true           # MON_GET_TABLE + SYSCAT.TABLES: per-table scans, row counts, row/page estimates
+      index: true           # MON_GET_INDEX: per-index scans, index-only scans, key updates
+      backup: true          # MON_GET_DATABASE's LAST_BACKUP column: seconds since the last completed backup
+      # Opt-in: per-statement counters from the package cache
+      # (MON_GET_PKG_CACHE_STMT). Needs one extra grant beyond every
+      # other metric above:
+      #   GRANT EXECUTE ON FUNCTION SYSPROC.MON_GET_PKG_CACHE_STMT TO USER <your-service-user>
+      queries: false
+    logs:
+      # Opt-in: reads db2diag.log content through
+      # SYSPROC.PD_GET_LOG_MSGS, a table function over the same SQL
+      # connection — no filesystem access to the Db2 host needed.
+      # Checkpointed like a log poller, so it needs storage below.
+      db2diag: false
+      # Opt-in: EXPLAIN PLAN FOR on the top statements in the package
+      # cache (same cardinality bound as metrics.queries), emitted as
+      # log records. The collector creates the stock SYSTOOLS.EXPLAIN_*
+      # tables itself on first start if they don't already exist — no
+      # manual DDL. Needs the same MON_GET_PKG_CACHE_STMT grant as
+      # metrics.queries, since it reads the same package cache for
+      # statement text.
+      query_plans: false
+    storage: file_storage
+
+extensions:
+  file_storage:
+    directory: /var/lib/db2luwreceiver-collector
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_mib: 256
+  batch:
+
+exporters:
+  otlphttp:
+    endpoint: ${env:LAST9_OTLP_ENDPOINT}
+    headers:
+      Authorization: Bearer ${env:LAST9_API_TOKEN}
+  debug:
+    verbosity: basic
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    metrics:
+      receivers: [db2luw]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp]
+    logs:
+      receivers: [db2luw]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp]
