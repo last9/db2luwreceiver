@@ -1,0 +1,5 @@
+api_base_url = "https://app.last9.io"
+org          = "my-org"
+region       = "us-west-2"
+# refresh_token        = "paste-here"
+# delete_refresh_token = ""
