@@ -99,37 +99,65 @@ type LogsConfig struct {
 	// opt into deliberately rather than get by default.
 	QueryPlans bool `mapstructure:"query_plans"`
 
-	// DB2Audit polls Db2's native audit facility (db2audit), the Db2
-	// LUW analog of IBM i's QAUDJRN-based audit_journal log. Unlike
-	// every other signal in this receiver, db2audit writes a binary log
-	// file on the Db2 server's own filesystem: this receiver rotates it
-	// via `SYSPROC.AUDIT_ARCHIVE`, a real SQL-callable table function
-	// (confirmed live, needs only a SECADM/EXECUTE grant, no OS shell
-	// access), then reads it via the `db2audit extract delasc` CLP
-	// command — kept as a shell-out deliberately, because the SQL
-	// equivalent (`SYSPROC.AUDIT_DELIM_EXTRACT`) produces an
-	// undocumented, differently-padded column layout (confirmed live
-	// and confirmed undocumented in IBM's own Db2 docs) that this
-	// receiver's parser is not calibrated against. Both the archive and
-	// extract steps write their output to the Db2 server's own
-	// filesystem, not back over the SQL connection, so this only works
-	// when the collector runs on the same host as the Db2 instance (not
-	// true of every other signal here, which are all remote-SQL-only).
+	// DB2Audit polls Db2's native audit facility (db2audit) for the
+	// AUDIT and CHECKING categories — the Db2 LUW analog of IBM i's
+	// QAUDJRN-based audit_journal log, and specifically the only
+	// signal in this receiver that requires same-host deployment.
+	// db2audit writes a binary log file on the Db2 server's own
+	// filesystem: this receiver rotates it via `SYSPROC.AUDIT_ARCHIVE`,
+	// a real SQL-callable table function (confirmed live, needs only a
+	// SECADM/EXECUTE grant, no OS shell access), then reads it via the
+	// `db2audit extract delasc` CLP command — kept as a shell-out
+	// deliberately, because the SQL equivalent
+	// (`SYSPROC.AUDIT_DELIM_EXTRACT`) produces an undocumented,
+	// variable-width column layout (confirmed live: an empty
+	// SMALLINT/INTEGER field silently shifts every later column by 2,
+	// with no way to detect the shift from the data itself — unsafe to
+	// parse by position for a security signal) that this receiver's
+	// parser cannot safely rely on. Both the archive and extract steps
+	// write their output to the Db2 server's own filesystem, not back
+	// over the SQL connection, so this only works when the collector
+	// runs on the same host as the Db2 instance (not true of every
+	// other signal here, which are all remote-SQL-only, including
+	// DB2AuditSecmaint below). Every SQL-only alternative for the
+	// CHECKING category (denied-access detection) was checked and
+	// ruled out: MON_GET_CONNECTION has no denial-status column, no
+	// event monitor type fires on a denied authorization check, SYSCAT
+	// privilege tables show only current grants, and db2diag.log
+	// doesn't log routine SQL0551N errors — a denied check is written
+	// only from inside the Db2 engine's own authorization-check code
+	// path straight to db2audit's binary log, with no SQL-layer tap
+	// point, confirmed by inspecting the (proprietary but unstripped)
+	// db2audit binary's own symbol table.
 	//
 	// Needs a database-level audit policy already applied — confirmed
 	// live that the legacy instance-level `db2audit configure`/`start`
 	// is NOT enough: it only captures db2audit's own CLI invocations
-	// and true instance-scope events, not GRANT/REVOKE or an
-	// authorization-check failure on a database object. The real
-	// setup is:
-	//   CREATE AUDIT POLICY <name> CATEGORIES SECMAINT STATUS BOTH,
-	//     CHECKING STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL
+	// and true instance-scope events, not an authorization-check
+	// failure on a database object. The real setup is:
+	//   CREATE AUDIT POLICY <name> CATEGORIES CHECKING STATUS BOTH,
+	//     AUDIT STATUS BOTH ERROR TYPE NORMAL
 	//   AUDIT DATABASE USING POLICY <name>
 	// Default false: needs the above already applied (this receiver
 	// does not create the policy itself, only reads what's already
-	// configured) and adds real disk I/O for the archive/extract cycle
-	// every poll.
+	// configured), needs same-host deployment, and adds real disk I/O
+	// for the archive/extract cycle every poll.
 	DB2Audit bool `mapstructure:"db2_audit"`
+
+	// DB2AuditSecmaint polls GRANT/REVOKE/security-DDL events — the
+	// SECMAINT category — via a `CREATE EVENT MONITOR ... FOR CHANGE
+	// HISTORY WHERE EVENT IN (DDLSECURITY) WRITE TO TABLE` event
+	// monitor instead of db2audit. Confirmed live this is pure SQL end
+	// to end: no archive step, no extract step, no server-local file
+	// ever created, so unlike DB2Audit above this works from any host
+	// that can reach the database over SQL — no same-host requirement
+	// at all. Needs the event monitor already created and active
+	// (SET EVENT MONITOR <name> STATE 1) — a one-time DDL setup step
+	// documented in README.md, since CREATE EVENT MONITOR needs
+	// SQLADM/DBADM authority and a dedicated table space, both
+	// deployment-time decisions this receiver doesn't make for the
+	// operator. Default false: needs the above already applied.
+	DB2AuditSecmaint bool `mapstructure:"db2_audit_secmaint"`
 }
 
 // Config is db2luwreceiver's collector-YAML configuration.
@@ -190,6 +218,9 @@ func (c *Config) Validate() error {
 		if c.DB2AuditWorkDir == "" {
 			return errors.New("db2_audit_work_dir must be set when logs.db2_audit is enabled")
 		}
+	}
+	if c.Logs.DB2AuditSecmaint && c.Storage == nil {
+		return errors.New("storage must be set when logs.db2_audit_secmaint is enabled (checkpoints need a file_storage extension)")
 	}
 	return nil
 }

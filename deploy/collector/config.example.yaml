@@ -53,30 +53,41 @@ receivers:
       # metrics.queries, since it reads the same package cache for
       # statement text.
       query_plans: false
-      # Opt-in: Db2's native audit facility (db2audit), the Db2 LUW
-      # analog of IBM i's QAUDJRN-based audit_journal log. Unlike every
-      # other signal in this receiver, db2audit has no SQL-callable
-      # API — this collector shells out to the db2audit CLP command to
-      # rotate (archive) and read (extract) its log, which only works
-      # when the collector process runs on the same host as the Db2
-      # instance, as the Db2 instance owner (or another user with
-      # db2audit execute rights). Needs db2_audit_work_dir below, and
-      # needs a database-level audit policy already applied — the
-      # legacy instance-level `db2audit configure`/`start` is NOT
-      # enough (confirmed live: it only captures db2audit's own CLI
-      # invocations, not GRANT/REVOKE or an authorization-check
-      # failure on a database object). Set up with:
-      #   db2 "CREATE AUDIT POLICY L9AUDIT CATEGORIES SECMAINT STATUS BOTH, CHECKING STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL"
+      # Opt-in: GRANT/REVOKE and other security-DDL activity (the
+      # SECMAINT category, equivalent of IBM i QAUDJRN's CA entries),
+      # via a CREATE EVENT MONITOR ... FOR CHANGE HISTORY target
+      # table. Pure SQL — no file ever written to the Db2 server's
+      # filesystem, so unlike db2_audit below this works from any host
+      # that can reach the database over SQL. Needs the event monitor
+      # created once, up front (requires SQLADM/DBADM authority):
+      #   db2 "CREATE EVENT MONITOR L9DB2AUDITSECMAINT FOR CHANGE HISTORY WHERE EVENT IN (DDLSECURITY) WRITE TO TABLE"
+      #   db2 "SET EVENT MONITOR L9DB2AUDITSECMAINT STATE 1"
+      db2_audit_secmaint: false
+      # Opt-in: Db2's native audit facility (db2audit) for the CHECKING
+      # category (authorization-check successes/failures, the Db2 LUW
+      # equivalent of QAUDJRN's AF entries) and AUDIT category
+      # (db2audit's own archive/extract activity). Unlike every other
+      # signal in this receiver, denied-access detection has no
+      # SQL-callable API at all — this collector shells out to the
+      # db2audit CLP command to rotate (archive) and read (extract) its
+      # log, which only works when the collector process runs on the
+      # same host as the Db2 instance, as the Db2 instance owner (or
+      # another user with db2audit execute rights). Needs
+      # db2_audit_work_dir below, and needs a database-level audit
+      # policy already applied — the legacy instance-level `db2audit
+      # configure`/`start` is NOT enough (confirmed live: it only
+      # captures db2audit's own CLI invocations, not an
+      # authorization-check failure on a database object). Set up
+      # with:
+      #   db2 "CREATE AUDIT POLICY L9AUDIT CATEGORIES CHECKING STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL"
       #   db2 "AUDIT DATABASE USING POLICY L9AUDIT"
-      # Captures CHECKING (authorization-check successes/failures,
-      # the Db2 LUW equivalent of QAUDJRN's AF entries), SECMAINT
-      # (grants/revokes, equivalent of QAUDJRN's CA), and AUDIT
-      # (db2audit's own archive/extract activity). CHECKING volume can
-      # be high on a busy database — it fires on routine catalog/
-      # package-cache lookups too, not just explicit permission checks.
+      # CHECKING volume can be high on a busy database — it fires on
+      # routine catalog/package-cache lookups too, not just explicit
+      # permission checks.
       db2_audit: false
     # Required only when logs.db2_audit is enabled: a local directory
-    # this receiver owns for db2audit's archive/extract cycle.
+    # this receiver owns for db2audit's archive/extract cycle. Not
+    # needed for db2_audit_secmaint, which has no local filesystem use.
     db2_audit_work_dir: /var/lib/db2luwreceiver-collector/db2audit
     storage: file_storage
 

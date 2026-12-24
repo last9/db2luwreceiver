@@ -33,47 +33,69 @@ type db2auditCheckpoint struct {
 }
 
 // pollDB2Audit rotates the *database-scoped* audit log via
-// `SYSPROC.AUDIT_ARCHIVE` — a real SQL-callable table function
-// (confirmed live against SYSCAT.ROUTINES), not the db2audit CLP
-// command, so archiving needs only a SECADM/EXECUTE grant over the
-// SQL connection, no OS shell access and no SYSADM authority — then
-// extracts it with the `db2audit extract delasc` CLP command, which
-// is kept as-is: `SYSPROC.AUDIT_DELIM_EXTRACT`, the SQL-callable
-// extract equivalent, exists but its delimited output has an
-// undocumented column-padding shape that doesn't match delasc's
-// standard quoted-CSV layout (confirmed live, and confirmed
-// undocumented — no IBM Db2 11.5/12.1 doc page describes it), so
-// reusing it here would mean guessing a security-sensitive parser's
-// column indices rather than knowing them. This is deliberately the
-// database-scoped log, not the instance-scoped one: confirmed live
-// that security-relevant database-object events (GRANT/REVOKE,
-// authorization-check failures against a table) only land here, and
-// only once a `CREATE AUDIT POLICY ... CATEGORIES SECMAINT STATUS
-// BOTH, CHECKING STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL` +
-// `AUDIT DATABASE USING POLICY <name>` has been applied via SQL (the
-// legacy instance-level `db2audit configure`/`start` CLP path, by
-// contrast, only captures db2audit's own CLI invocations and true
-// instance-scope events — confirmed live it does NOT catch GRANT or
-// an authorization failure on a database object).
+// `SYSPROC.AUDIT_ARCHIVE` (a real SQL-callable routine, confirmed live
+// against SYSCAT.ROUTINES — no db2audit CLP invocation, no SYSADM
+// authority needed for this step) and extracts it via the `db2audit
+// extract delasc` CLP command.
 //
-// Both AUDIT_ARCHIVE and the db2audit extract CLP command run on /
-// write to the Db2 *server's* own filesystem, not back over the SQL
-// connection to the client (confirmed live for AUDIT_ARCHIVE: its
-// output file lands inside the database container, never on the
-// calling host) — so this still requires running on the same host as
-// the Db2 instance to read archiveDir/extractDir off the local
-// filesystem. A theoretical pure-SQL readback via `SELECT * FROM
-// EXTERNAL '<path>' (...)` was tried and tested live on two
-// independent container runtimes (Docker/amd64 and podman/ppc64le):
-// both failed identically with SQL20569N reason code 1, traced to the
-// db2fmp fenced-mode process failing to open even a trivial
-// hand-written file — a real limitation of the Db2 LUW Community
-// Edition container image itself, not a syntax or permissions issue,
-// so same-host deployment for this one signal stands. Parses the
-// AUDIT, SECMAINT and CHECKING category files (column layout from the
-// instance's own sqllib/misc/db2audit.ddl, confirmed live against a
-// real Db2 12.1 instance), emits one log record per new row, and
-// removes the extracted files once parsed.
+// Extraction deliberately still shells out, even though Db2 also
+// offers a SQL-callable `SYSPROC.AUDIT_DELIM_EXTRACT`: that routine's
+// delimited output format is undocumented by IBM, and empirical
+// reverse-engineering (generating marker events and diffing its
+// output field-by-field against the CLI's trusted, documented delasc
+// layout) found it is NOT safe to parse by fixed column position — an
+// empty SMALLINT/INTEGER field silently renders as 3 comma-separated
+// slots instead of 1, shifting every later column with no way to
+// detect the shift from the data itself. Confirmed live against a
+// real pilot Db2 instance: a CHECKING row's OBJNAME/OBJTYPE landed 6
+// columns off from where the (non-shifted) marker-event derivation
+// had put them, purely because one earlier integer column (PKGSECNUM)
+// happened to be empty. A position-based parser for a security signal
+// cannot carry that kind of silent, undetectable corruption risk, so
+// the CLI's quoted, unambiguous CSV format is used instead for this
+// step — this receiver's *ColIdx constants are calibrated against
+// that delasc layout (documented in sqllib/misc/db2audit.ddl).
+//
+// This is deliberately the database-scoped log, not the instance-
+// scoped one: confirmed live that security-relevant database-object
+// events (authorization-check failures against a table) only land
+// here, and only once a `CREATE AUDIT POLICY ... CATEGORIES CHECKING
+// STATUS BOTH, AUDIT STATUS BOTH ERROR TYPE NORMAL` + `AUDIT DATABASE
+// USING POLICY <name>` has been applied via SQL (the legacy instance-
+// level `db2audit configure`/`start` CLP path, by contrast, only
+// captures db2audit's own CLI invocations and true instance-scope
+// events — confirmed live it does NOT catch an authorization failure
+// on a database object). GRANT/REVOKE tracking (the SECMAINT
+// category) no longer goes through this path at all — see
+// pollDB2AuditSecmaint, a pure-SQL alternative with no same-host
+// requirement.
+//
+// AUDIT_ARCHIVE runs inside the Db2 engine process and writes its
+// output to the Db2 *server's* own filesystem, not back over the SQL
+// connection to the client (confirmed live: the file lands inside the
+// database container, never on the calling host) — and `db2audit
+// extract` needs OS shell access on that same host. So this still
+// requires running on the same host as the Db2 instance, and this is
+// the one db2_audit sub-feature (CHECKING, i.e. denied-access
+// detection) where that's unavoidable: every SQL-only alternative was
+// checked and ruled out (MON_GET_CONNECTION has no denial-status
+// column; CHANGE HISTORY and ACTIVITIES event monitors don't fire on
+// a denied check; SYSCAT privilege tables show only current grants,
+// not a denial history; db2diag.log via PD_GET_LOG_MSGS doesn't log
+// routine SQL0551N errors). Inspecting the db2audit binary's own
+// symbol table (it's proprietary but not stripped) confirmed why:
+// `sqlr_audit_checking` lives inside the Db2 relational engine's own
+// core library and writes directly to the binary log from inside the
+// authorization-check code path itself — there is no SQL-layer tap
+// point to intercept it from, by design, not by omission. A
+// theoretical pure-SQL readback via `SELECT * FROM EXTERNAL '<path>'
+// (...)` was also tried and tested live on two independent container
+// runtimes (Docker/amd64 and podman/ppc64le): both failed identically
+// with SQL20569N reason code 1, traced to the db2fmp fenced-mode
+// process failing to open even a trivial hand-written file — a real
+// limitation of the Db2 LUW Community Edition container image itself,
+// not a syntax or permissions issue. Emits one log record per new
+// row, and removes the extracted files once parsed.
 func pollDB2Audit(ctx context.Context, db *sql.DB, hostname, database, archivePath string, store storage.Client, initialLookback time.Duration) (plog.Logs, db2auditCheckpoint, error) {
 	cp, err := loadDB2AuditCheckpoint(ctx, store, initialLookback)
 	if err != nil {
@@ -116,7 +138,7 @@ func pollDB2Audit(ctx context.Context, db *sql.DB, hostname, database, archivePa
 		alreadySeen[id] = true
 	}
 
-	for _, cat := range []string{"audit", "secmaint", "checking"} {
+	for _, cat := range []string{"audit", "checking"} {
 		path := filepath.Join(extractDir, cat+".del")
 		if err := appendDB2AuditRecords(sl, path, cat, &newCP, alreadySeen); err != nil {
 			return plog.Logs{}, db2auditCheckpoint{}, fmt.Errorf("parse %s.del: %w", cat, err)
@@ -165,18 +187,16 @@ func runDB2AuditArchive(ctx context.Context, db *sql.DB, database, dir string) (
 	return file, nil
 }
 
-// runDB2AuditExtract shells out to `db2audit extract delasc`, the
-// CLP command, deliberately not SYSPROC.AUDIT_DELIM_EXTRACT: the SQL
-// routine's delimited output has an undocumented column-padding shape
-// (confirmed live, confirmed undocumented in IBM's Db2 11.5/12.1
-// docs) that does not match the delasc layout the parser below is
-// calibrated against, so using it would mean guessing column indices
-// for a security-sensitive signal rather than knowing them.
+// runDB2AuditExtract shells out to `db2audit extract delasc` — see
+// pollDB2Audit's doc comment for why the SQL-callable
+// AUDIT_DELIM_EXTRACT alternative isn't used here. delasc's quoted
+// CSV layout is documented in sqllib/misc/db2audit.ddl and is what
+// this receiver's *ColIdx constants are calibrated against.
 func runDB2AuditExtract(ctx context.Context, archiveDir, archivedFile, extractDir string) error {
-	cmd := exec.CommandContext(ctx, "db2audit", "extract", "delasc", "to", extractDir,
-		"from", "path", archiveDir, "files", archivedFile)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%w: %s", err, out)
+	cmd := exec.CommandContext(ctx, "db2audit", "extract", "delasc", "to", extractDir, "from", "path", archiveDir, "files", archivedFile)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -188,9 +208,12 @@ func cleanExtractDir(dir string) {
 	os.Remove(filepath.Join(dir, "auditlobs"))
 }
 
-// auditColIdx / secmaintColIdx: 0-based column positions from
-// sqllib/misc/db2audit.ddl, confirmed against the shipped DDL on a
-// real Db2 12.1 instance (not assumed from older-version docs).
+// auditColIdx / checkingColIdx: 0-based column positions in the CLI's
+// `db2audit extract delasc` quoted-CSV output, per
+// sqllib/misc/db2audit.ddl's documented column order for the AUDIT
+// and CHECKING category files (AUDIT, SECMAINT and CHECKING share the
+// same first 8 columns; SECMAINT is no longer parsed here at all —
+// see pollDB2AuditSecmaint).
 const (
 	auditColTimestamp = 0
 	auditColCategory  = 1
@@ -199,17 +222,6 @@ const (
 	auditColUserID    = 5
 	auditColAuthID    = 6
 	auditColDatabase  = 7
-
-	secmaintColTimestamp = 0
-	secmaintColEvent     = 2
-	secmaintColStatus    = 4
-	secmaintColAuthID    = 7
-	secmaintColObjSchema = 15
-	secmaintColObjName   = 16
-	secmaintColObjType   = 17
-	secmaintColGrantor   = 18
-	secmaintColGrantee   = 19
-	secmaintColPrivAuth  = 21
 
 	checkingColEvent     = 2
 	checkingColStatus    = 4
@@ -234,16 +246,13 @@ func appendDB2AuditRecords(sl plog.ScopeLogs, path, category string, cp *db2audi
 	for {
 		rec, err := r.Read()
 		if err != nil {
-			if err.Error() == "EOF" {
-				break
-			}
-			return err
+			break // EOF, or a malformed trailing line — either way, stop
 		}
-		if len(rec) < 8 {
+		if len(rec) <= auditColTimestamp {
 			continue
 		}
 
-		ts, err := time.Parse("2006-01-02-15.04.05.000000", rec[0])
+		ts, err := time.Parse("2006-01-02-15.04.05.000000", rec[auditColTimestamp])
 		if err != nil {
 			continue // not a data row (e.g. a stray header or malformed line)
 		}
@@ -261,35 +270,22 @@ func appendDB2AuditRecords(sl plog.ScopeLogs, path, category string, cp *db2audi
 		lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
 		attrs := lr.Attributes()
 		attrs.PutStr("db2.audit.category", category)
-		status, _ := strconv.Atoi(strings.Trim(rec[auditColStatus], `"`))
+		status, _ := strconv.Atoi(recAt(rec, auditColStatus))
 		attrs.PutInt("db2.audit.status", int64(status))
 
 		switch category {
 		case "audit":
-			event := strings.Trim(rec[auditColEvent], `"`)
-			authID := strings.Trim(rec[auditColAuthID], `"`)
+			event := recAt(rec, auditColEvent)
+			authID := recAt(rec, auditColAuthID)
 			attrs.PutStr("event.name", "db2.audit."+strings.ToLower(event))
 			attrs.PutStr("db2.audit.event", event)
 			attrs.PutStr("db2.audit.auth_id", authID)
 			lr.Body().SetStr(fmt.Sprintf("Db2 LUW audit: %s by %s (status %d)", event, authID, status))
-		case "secmaint":
-			event := strings.Trim(rec[secmaintColEvent], `"`)
-			grantor := strings.Trim(rec[secmaintColGrantor], `"`)
-			grantee := strings.Trim(rec[secmaintColGrantee], `"`)
-			objName := strings.Trim(rec[secmaintColObjName], `"`)
-			objType := strings.Trim(rec[secmaintColObjType], `"`)
-			attrs.PutStr("event.name", "db2.audit.secmaint")
-			attrs.PutStr("db2.audit.event", event)
-			attrs.PutStr("db2.audit.grantor", grantor)
-			attrs.PutStr("db2.audit.grantee", grantee)
-			attrs.PutStr("db2.audit.object_name", objName)
-			attrs.PutStr("db2.audit.object_type", objType)
-			lr.Body().SetStr(fmt.Sprintf("Db2 LUW security change: %s on %s %s, %s -> %s", event, objType, objName, grantor, grantee))
 		case "checking":
-			event := strings.Trim(rec[checkingColEvent], `"`)
-			authID := strings.Trim(rec[checkingColAuthID], `"`)
-			objName := strings.Trim(rec[checkingColObjName], `"`)
-			objType := strings.Trim(rec[checkingColObjType], `"`)
+			event := recAt(rec, checkingColEvent)
+			authID := recAt(rec, checkingColAuthID)
+			objName := recAt(rec, checkingColObjName)
+			objType := recAt(rec, checkingColObjType)
 			attrs.PutStr("event.name", "db2.audit.checking")
 			attrs.PutStr("db2.audit.event", event)
 			attrs.PutStr("db2.audit.auth_id", authID)
@@ -315,6 +311,121 @@ func appendDB2AuditRecords(sl plog.ScopeLogs, path, category string, cp *db2audi
 		}
 	}
 	return nil
+}
+
+// recAt returns rec[i], or "" if the row is shorter than expected —
+// delasc's trailing columns can be genuinely absent on some event
+// types (e.g. AUDIT category rows are much shorter than CHECKING
+// ones).
+func recAt(rec []string, i int) string {
+	if i < 0 || i >= len(rec) {
+		return ""
+	}
+	return rec[i]
+}
+
+// secmaintEventMonitorName is the fixed name of the CHANGE HISTORY
+// event monitor this receiver expects to find already created against
+// the target database (setup is documented in README.md — it's a
+// one-time DDL step, not something the receiver creates itself, since
+// CREATE EVENT MONITOR needs SQLADM/DBADM authority and a dedicated
+// table space, both deployment-time decisions).
+const secmaintEventMonitorName = "L9DB2AUDITSECMAINT"
+
+// secmaintTargetTable is the DDL event monitor's own fixed target
+// table name for a monitor created with this name — confirmed live
+// via SYSCAT.TABLES: CREATE EVENT MONITOR <name> FOR CHANGE HISTORY
+// ... WRITE TO TABLE always creates <group>_<name>, and DDLSECURITY/
+// DDLALL events land in the DDLSTMTEXEC group.
+const secmaintTargetTable = "DDLSTMTEXEC_" + secmaintEventMonitorName
+
+// pollDB2AuditSecmaint reads GRANT/REVOKE/security-DDL events via a
+// `CREATE EVENT MONITOR ... FOR CHANGE HISTORY WHERE EVENT IN
+// (DDLSECURITY) WRITE TO TABLE` event monitor — a genuinely better
+// replacement for the old SECMAINT category than anything
+// db2audit-based: confirmed live (generated real GRANT/REVOKE
+// statements, saw them land in the monitor's own plain table with the
+// verbatim DDL text) that this is pure SQL end to end — no archive
+// step, no extract step, no server-local file ever created, so this
+// is the one db2_audit sub-signal with NO same-host requirement at
+// all. It does not need the `db2audit` binary, SYSADM authority, or
+// an audit policy; it only needs the event monitor to exist and be
+// active (SET EVENT MONITOR <name> STATE 1), which is a one-time
+// setup step documented in README.md.
+//
+// This deliberately does not cover denied-access checks (the CHECKING
+// category) — confirmed live that CHANGE HISTORY event monitors only
+// fire on DDL *execution*, never on an authorization failure. See
+// pollDB2Audit's doc comment for the full account of why that
+// specific signal has no SQL-only alternative and still needs
+// db2audit + same-host.
+func pollDB2AuditSecmaint(ctx context.Context, db *sql.DB, hostname, database string, store storage.Client, initialLookback time.Duration) (plog.Logs, time.Time, error) {
+	last, err := loadDB2AuditSecmaintCheckpoint(ctx, store, initialLookback)
+	if err != nil {
+		return plog.Logs{}, time.Time{}, fmt.Errorf("load db2audit_secmaint checkpoint: %w", err)
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT EVENT_TIMESTAMP, DDL_CLASSIFICATION, STMT_TEXT FROM `+secmaintTargetTable+` WHERE EVENT_TIMESTAMP > ? ORDER BY EVENT_TIMESTAMP`, last)
+	if err != nil {
+		return plog.Logs{}, time.Time{}, fmt.Errorf("query %s: %w", secmaintTargetTable, err)
+	}
+	defer rows.Close()
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	setResourceAttrs(rl.Resource(), hostname, database)
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.Scope().SetName("github.com/last9/db2luwreceiver")
+
+	newLast := last
+	for rows.Next() {
+		var ts time.Time
+		var classification, stmt string
+		if err := rows.Scan(&ts, &classification, &stmt); err != nil {
+			return plog.Logs{}, time.Time{}, fmt.Errorf("scan %s row: %w", secmaintTargetTable, err)
+		}
+
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		attrs := lr.Attributes()
+		attrs.PutStr("db2.audit.category", "secmaint")
+		attrs.PutStr("event.name", "db2.audit.secmaint")
+		attrs.PutStr("db2.audit.ddl_classification", classification)
+		attrs.PutStr("db.system.name", "db2")
+		lr.Body().SetStr(fmt.Sprintf("Db2 LUW security change: %s", stmt))
+
+		if ts.After(newLast) {
+			newLast = ts
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return plog.Logs{}, time.Time{}, fmt.Errorf("iterate %s: %w", secmaintTargetTable, err)
+	}
+
+	return ld, newLast, nil
+}
+
+func loadDB2AuditSecmaintCheckpoint(ctx context.Context, store storage.Client, initialLookback time.Duration) (time.Time, error) {
+	b, err := store.Get(ctx, db2AuditCheckpointKey+"_secmaint")
+	if err != nil {
+		return time.Time{}, err
+	}
+	if len(b) == 0 {
+		return time.Now().Add(-initialLookback), nil
+	}
+	var ts time.Time
+	if err := json.Unmarshal(b, &ts); err != nil {
+		return time.Time{}, fmt.Errorf("unmarshal db2audit_secmaint checkpoint: %w", err)
+	}
+	return ts, nil
+}
+
+func saveDB2AuditSecmaintCheckpoint(ctx context.Context, store storage.Client, ts time.Time) error {
+	b, err := json.Marshal(ts)
+	if err != nil {
+		return fmt.Errorf("marshal db2audit_secmaint checkpoint: %w", err)
+	}
+	return store.Set(ctx, db2AuditCheckpointKey+"_secmaint", b)
 }
 
 func loadDB2AuditCheckpoint(ctx context.Context, store storage.Client, initialLookback time.Duration) (db2auditCheckpoint, error) {

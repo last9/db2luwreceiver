@@ -59,10 +59,10 @@ func (r *db2luwReceiver) Start(ctx context.Context, host component.Host) error {
 	r.db = db
 	r.set.Logger.Info("db2luwreceiver started", zap.String("host", r.cfg.Hostname), zap.String("database", r.cfg.Database))
 
-	if r.logs != nil && (r.cfg.Logs.DB2Diag || r.cfg.Logs.QueryPlans || r.cfg.Logs.DB2Audit) {
+	if r.logs != nil && (r.cfg.Logs.DB2Diag || r.cfg.Logs.QueryPlans || r.cfg.Logs.DB2Audit || r.cfg.Logs.DB2AuditSecmaint) {
 		if r.cfg.Storage == nil {
 			db.Close()
-			return fmt.Errorf("db2luwreceiver: logs.db2diag, logs.query_plans and logs.db2_audit require checkpoint storage")
+			return fmt.Errorf("db2luwreceiver: logs.db2diag, logs.query_plans, logs.db2_audit and logs.db2_audit_secmaint require checkpoint storage")
 		}
 		store, err := getStorageClient(ctx, host, *r.cfg.Storage, r.set.ID)
 		if err != nil {
@@ -117,6 +117,9 @@ func (r *db2luwReceiver) Start(ctx context.Context, host component.Host) error {
 	}
 	if r.logs != nil && r.cfg.Logs.DB2Audit {
 		r.startDB2AuditPollLoop(scrapeCtx)
+	}
+	if r.logs != nil && r.cfg.Logs.DB2AuditSecmaint {
+		r.startDB2AuditSecmaintPollLoop(scrapeCtx)
 	}
 
 	return nil
@@ -213,6 +216,38 @@ func (r *db2luwReceiver) startDB2AuditPollLoop(ctx context.Context) {
 				}
 				if err := saveDB2AuditCheckpoint(ctx, r.storage, newCP); err != nil {
 					r.set.Logger.Error("db2luwreceiver: failed to save db2audit checkpoint", zap.Error(err))
+				}
+			}
+		}
+	}()
+}
+
+func (r *db2luwReceiver) startDB2AuditSecmaintPollLoop(ctx context.Context) {
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+
+		ticker := time.NewTicker(r.cfg.CollectionInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				ld, newLast, err := pollDB2AuditSecmaint(ctx, r.db, r.cfg.Hostname, r.cfg.Database, r.storage, 2*time.Minute)
+				if err != nil {
+					r.set.Logger.Warn("db2luwreceiver: db2audit_secmaint poll had errors", zap.Error(err))
+					continue
+				}
+				if ld.ResourceLogs().Len() > 0 {
+					if err := r.logs.ConsumeLogs(ctx, ld); err != nil {
+						r.set.Logger.Error("db2luwreceiver: failed to forward db2audit_secmaint logs", zap.Error(err))
+						continue
+					}
+				}
+				if err := saveDB2AuditSecmaintCheckpoint(ctx, r.storage, newLast); err != nil {
+					r.set.Logger.Error("db2luwreceiver: failed to save db2audit_secmaint checkpoint", zap.Error(err))
 				}
 			}
 		}
